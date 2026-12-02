@@ -7,12 +7,27 @@
    ones that cut the stencil open. Bars slide in and out on every change.
 
    Geometry is computed from the screen size at load time, so the same code
-   runs on 144x168 (aplite/basalt/diorite/flint) and 200x228 (emery). */
+   runs on 144x168 (aplite/basalt/diorite/flint) and 200x228 (emery).
+
+   Power notes:
+   - Everything is drawn by a single layer, so a frame is one cheap pass.
+   - All bars of a transition share one AppTimer running at ~15 fps for
+     TRANSITION_FRAMES frames, instead of one PropertyAnimation per bar at the
+     framework's ~30 fps for 2 s. That is ~12 renders per minute change
+     instead of ~60.
+   - The transition is skipped (one redraw only) when the battery is low and
+     not charging, or while Quiet Time is active. */
 
 #define NUM_QUADRANTS 4
 #define NUM_SEGMENTS 8
 #define NUM_POINTS 2
-#define ANIMATION_MS 2000
+
+#define TRANSITION_FRAMES 12
+#define FRAME_INTERVAL_MS 66
+#define LOW_BATTERY_PERCENT 20
+
+/* Progress of a bar: 0 = retracted, FULL = fully drawn. */
+#define FULL 256
 
 #define BACKGROUND_COLOR GColorBlack
 #define FOREGROUND_COLOR GColorWhite
@@ -23,15 +38,17 @@ typedef struct {
 } Segment;
 
 typedef struct {
-  Layer *layer;
-  Layer *points[NUM_POINTS];
-  Layer *segments[NUM_SEGMENTS];
-  Animation *animations[NUM_SEGMENTS];
-  uint8_t current_segments;
+  GPoint origin;                    /* top-left of the quadrant on screen */
+  uint8_t mask;                     /* target segments for the current digit */
+  int16_t start[NUM_SEGMENTS];      /* progress when the transition began */
+  int16_t target[NUM_SEGMENTS];     /* progress at the end of the transition */
 } Quadrant;
 
 static Window *s_window;
-static Layer *s_cross;
+static Layer *s_canvas;
+static AppTimer *s_timer;
+static int s_frame = TRANSITION_FRAMES;  /* TRANSITION_FRAMES = idle */
+
 static Quadrant s_quadrants[NUM_QUADRANTS];
 static Segment s_segments[NUM_SEGMENTS];
 static GRect s_points[NUM_POINTS];
@@ -84,112 +101,114 @@ static void compute_geometry(int w, int h, int t) {
   s_segments[7] = (Segment){ GRect(0, a, cx + t, t), GRect(cx, a, 0, t) };
 }
 
-/*******************/
-/* DRAWING         */
-/*******************/
+/*************/
+/* PROGRESS  */
+/*************/
 
-static void fill_layer(Layer *layer, GContext *ctx) {
-  graphics_context_set_fill_color(ctx, FOREGROUND_COLOR);
-  graphics_fill_rect(ctx, layer_get_bounds(layer), 0, GCornerNone);
+/* Ease-out (quadratic): fast start, gentle landing. Returns 0..FULL. */
+static int eased(int frame) {
+  const int inv = TRANSITION_FRAMES - frame;
+  return FULL - (FULL * inv * inv) / (TRANSITION_FRAMES * TRANSITION_FRAMES);
 }
 
-static void draw_cross(Layer *layer, GContext *ctx) {
+static int segment_progress(const Quadrant *q, int i) {
+  return q->start[i] + ((q->target[i] - q->start[i]) * eased(s_frame)) / FULL;
+}
+
+static int lerp(int from, int to, int p) {
+  return from + ((to - from) * p) / FULL;
+}
+
+/*************/
+/* DRAWING   */
+/*************/
+
+static void fill(GContext *ctx, GPoint origin, GRect r) {
+  if (r.size.w > 0 && r.size.h > 0) {
+    r.origin.x += origin.x;
+    r.origin.y += origin.y;
+    graphics_fill_rect(ctx, r, 0, GCornerNone);
+  }
+}
+
+static void canvas_update(Layer *layer, GContext *ctx) {
   const GRect b = layer_get_bounds(layer);
   graphics_context_set_fill_color(ctx, FOREGROUND_COLOR);
+
+  /* Cross */
   graphics_fill_rect(ctx, GRect((b.size.w - s_stroke) / 2, 0, s_stroke, b.size.h), 0, GCornerNone);
   graphics_fill_rect(ctx, GRect(0, (b.size.h - s_stroke) / 2, b.size.w, s_stroke), 0, GCornerNone);
-}
 
-/*************/
-/* SEGMENTS  */
-/*************/
+  for (int q = 0; q < NUM_QUADRANTS; q++) {
+    const Quadrant *quad = &s_quadrants[q];
 
-/* Since SDK 3 the system destroys an animation once it stops, so we only keep
-   a handle while it runs and clear it from the stopped handler. The context
-   is the slot that holds the handle. */
-static void animation_stopped(Animation *animation, bool finished, void *context) {
-  Animation **slot = context;
-  if (*slot == animation) {
-    *slot = NULL;
-  }
-}
+    for (int i = 0; i < NUM_POINTS; i++) {
+      fill(ctx, quad->origin, s_points[i]);
+    }
 
-static void cancel_animation(Animation **slot) {
-  if (*slot) {
-    animation_unschedule(*slot);  /* fires animation_stopped, which clears *slot */
-    *slot = NULL;
-  }
-}
-
-static void segment_animate(Quadrant *quadrant, int id, bool show) {
-  Layer *layer = quadrant->segments[id];
-  Animation **slot = &quadrant->animations[id];
-
-  cancel_animation(slot);
-
-  /* Start from wherever the bar currently is, so an interrupted transition
-     continues smoothly instead of jumping. */
-  GRect from = layer_get_frame(layer);
-  GRect to = show ? s_segments[id].visible : s_segments[id].invisible;
-
-  PropertyAnimation *prop = property_animation_create_layer_frame(layer, &from, &to);
-  if (!prop) {
-    layer_set_frame(layer, to);
-    return;
-  }
-  Animation *anim = property_animation_get_animation(prop);
-  animation_set_duration(anim, ANIMATION_MS);
-  animation_set_curve(anim, AnimationCurveLinear);
-  animation_set_handlers(anim, (AnimationHandlers){ .stopped = animation_stopped }, slot);
-  *slot = anim;
-  animation_schedule(anim);
-}
-
-static void quadrant_show_digit(Quadrant *quadrant, int digit) {
-  const uint8_t next = DIGIT_MASKS[digit % 10];
-  const uint8_t changed = quadrant->current_segments ^ next;
-  for (int i = 0; i < NUM_SEGMENTS; i++) {
-    if (changed & (1 << i)) {
-      segment_animate(quadrant, i, next & (1 << i));
+    for (int i = 0; i < NUM_SEGMENTS; i++) {
+      const int p = segment_progress(quad, i);
+      if (p <= 0) continue;
+      const GRect v = s_segments[i].visible;
+      const GRect h = s_segments[i].invisible;
+      fill(ctx, quad->origin, GRect(lerp(h.origin.x, v.origin.x, p),
+                                    lerp(h.origin.y, v.origin.y, p),
+                                    lerp(h.size.w, v.size.w, p),
+                                    lerp(h.size.h, v.size.h, p)));
     }
   }
-  quadrant->current_segments = next;
 }
 
-/*************/
-/* QUADRANTS */
-/*************/
+/***************/
+/* TRANSITIONS */
+/***************/
 
-static void quadrant_init(Quadrant *quadrant, GRect frame, Layer *parent) {
-  quadrant->layer = layer_create(frame);
-
-  for (int i = 0; i < NUM_POINTS; i++) {
-    quadrant->points[i] = layer_create(s_points[i]);
-    layer_set_update_proc(quadrant->points[i], fill_layer);
-    layer_add_child(quadrant->layer, quadrant->points[i]);
-  }
-
-  for (int i = 0; i < NUM_SEGMENTS; i++) {
-    quadrant->segments[i] = layer_create(s_segments[i].invisible);
-    layer_set_update_proc(quadrant->segments[i], fill_layer);
-    layer_add_child(quadrant->layer, quadrant->segments[i]);
-    quadrant->animations[i] = NULL;
-  }
-
-  quadrant->current_segments = 0;
-  layer_add_child(parent, quadrant->layer);
+static void frame_tick(void *context) {
+  s_frame++;
+  layer_mark_dirty(s_canvas);
+  s_timer = (s_frame < TRANSITION_FRAMES)
+              ? app_timer_register(FRAME_INTERVAL_MS, frame_tick, NULL)
+              : NULL;
 }
 
-static void quadrant_deinit(Quadrant *quadrant) {
-  /* Stop animations before destroying the layers they animate. */
-  for (int i = 0; i < NUM_SEGMENTS; i++) {
-    cancel_animation(&quadrant->animations[i]);
-    layer_destroy(quadrant->segments[i]);
+static bool should_animate(void) {
+  if (quiet_time_is_active()) {
+    return false;
   }
-  for (int i = 0; i < NUM_POINTS; i++) {
-    layer_destroy(quadrant->points[i]);
+  const BatteryChargeState battery = battery_state_service_peek();
+  return battery.is_plugged || battery.charge_percent > LOW_BATTERY_PERCENT;
+}
+
+/* Start a transition from wherever each bar is now towards new_masks. */
+static void show_digits(const uint8_t new_masks[NUM_QUADRANTS]) {
+  bool changed = false;
+
+  for (int q = 0; q < NUM_QUADRANTS; q++) {
+    Quadrant *quad = &s_quadrants[q];
+    changed |= (quad->mask != new_masks[q]);
+    for (int i = 0; i < NUM_SEGMENTS; i++) {
+      quad->start[i] = segment_progress(quad, i);  /* freeze current position */
+      quad->target[i] = (new_masks[q] & (1 << i)) ? FULL : 0;
+    }
+    quad->mask = new_masks[q];
   }
-  layer_destroy(quadrant->layer);
+
+  if (!changed && s_frame >= TRANSITION_FRAMES) {
+    return;  /* nothing moved: no redraw at all */
+  }
+
+  if (s_timer) {
+    app_timer_cancel(s_timer);
+    s_timer = NULL;
+  }
+
+  if (should_animate()) {
+    s_frame = 0;
+    s_timer = app_timer_register(FRAME_INTERVAL_MS, frame_tick, NULL);
+  } else {
+    s_frame = TRANSITION_FRAMES;  /* jump straight to the end state */
+  }
+  layer_mark_dirty(s_canvas);
 }
 
 /****************/
@@ -202,10 +221,13 @@ static void update_time(struct tm *t) {
     hour %= 12;
     if (hour == 0) hour = 12;
   }
-  quadrant_show_digit(&s_quadrants[0], hour / 10);
-  quadrant_show_digit(&s_quadrants[1], hour % 10);
-  quadrant_show_digit(&s_quadrants[2], t->tm_min / 10);
-  quadrant_show_digit(&s_quadrants[3], t->tm_min % 10);
+  const uint8_t masks[NUM_QUADRANTS] = {
+    DIGIT_MASKS[hour / 10],
+    DIGIT_MASKS[hour % 10],
+    DIGIT_MASKS[t->tm_min / 10],
+    DIGIT_MASKS[t->tm_min % 10],
+  };
+  show_digits(masks);
 }
 
 static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
@@ -236,14 +258,17 @@ static void window_load(Window *window) {
   compute_geometry(left_w < right_w ? left_w : right_w,
                    top_h < bottom_h ? top_h : bottom_h, s_stroke);
 
-  s_cross = layer_create(bounds);
-  layer_set_update_proc(s_cross, draw_cross);
-  layer_add_child(root, s_cross);
+  const GPoint origins[NUM_QUADRANTS] = {
+    GPoint(0, 0), GPoint(right_x, 0), GPoint(0, bottom_y), GPoint(right_x, bottom_y),
+  };
+  for (int q = 0; q < NUM_QUADRANTS; q++) {
+    s_quadrants[q] = (Quadrant){ .origin = origins[q] };  /* all bars retracted */
+  }
+  s_frame = TRANSITION_FRAMES;
 
-  quadrant_init(&s_quadrants[0], GRect(0, 0, left_w, top_h), root);
-  quadrant_init(&s_quadrants[1], GRect(right_x, 0, right_w, top_h), root);
-  quadrant_init(&s_quadrants[2], GRect(0, bottom_y, left_w, bottom_h), root);
-  quadrant_init(&s_quadrants[3], GRect(right_x, bottom_y, right_w, bottom_h), root);
+  s_canvas = layer_create(bounds);
+  layer_set_update_proc(s_canvas, canvas_update);
+  layer_add_child(root, s_canvas);
 
   /* Draw the current time immediately instead of waiting for the next minute. */
   time_t now = time(NULL);
@@ -251,10 +276,11 @@ static void window_load(Window *window) {
 }
 
 static void window_unload(Window *window) {
-  for (int i = 0; i < NUM_QUADRANTS; i++) {
-    quadrant_deinit(&s_quadrants[i]);
+  if (s_timer) {
+    app_timer_cancel(s_timer);
+    s_timer = NULL;
   }
-  layer_destroy(s_cross);
+  layer_destroy(s_canvas);
 }
 
 /****************/

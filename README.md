@@ -15,6 +15,8 @@ Please report any bugs as this will be the base for the animated version.
 * Fixed a crash on SDK 3+: finished animations are freed by the system and were being destroyed a second time
 * The time is drawn as soon as the face opens instead of after the next minute tick
 * Interrupted transitions continue from the bar's current position
+* Lower power: one drawing layer instead of 26, and a single ~0.8 s / 15 fps transition (~12 redraws per minute change instead of ~60)
+* No animation (single redraw) when the battery is at 20% or less and not charging, or during Quiet Time
 
 ![Pebble Time 2](screenshots/emery.png) ![Pebble Time](screenshots/basalt.png)
 
