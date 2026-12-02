@@ -12,9 +12,9 @@
    Power notes:
    - Everything is drawn by a single layer, so a frame is one cheap pass.
    - All bars of a transition share one AppTimer running at ~15 fps for
-     TRANSITION_FRAMES frames, instead of one PropertyAnimation per bar at the
-     framework's ~30 fps for 2 s. That is ~12 renders per minute change
-     instead of ~60.
+     the same 2 s, instead of one PropertyAnimation per bar at the
+     framework's ~30 fps. That is ~30 renders per minute change instead
+     of ~60.
    - The transition is skipped (one redraw only) when the battery is low and
      not charging, or while Quiet Time is active. */
 
@@ -22,7 +22,7 @@
 #define NUM_SEGMENTS 8
 #define NUM_POINTS 2
 
-#define TRANSITION_FRAMES 12
+#define TRANSITION_FRAMES 30   /* 30 x 66 ms ~= 2 s, as in the original */
 #define FRAME_INTERVAL_MS 66
 #define LOW_BATTERY_PERCENT 20
 
@@ -105,10 +105,9 @@ static void compute_geometry(int w, int h, int t) {
 /* PROGRESS  */
 /*************/
 
-/* Ease-out (quadratic): fast start, gentle landing. Returns 0..FULL. */
+/* Linear, like the original slide. Returns 0..FULL. */
 static int eased(int frame) {
-  const int inv = TRANSITION_FRAMES - frame;
-  return FULL - (FULL * inv * inv) / (TRANSITION_FRAMES * TRANSITION_FRAMES);
+  return (FULL * frame) / TRANSITION_FRAMES;
 }
 
 static int segment_progress(const Quadrant *q, int i) {
