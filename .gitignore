@@ -1,4 +1,4 @@
-.lock-waf_darwin_build
-
-# Ignore build generated files
+.lock-waf*
 build
+node_modules
+*.png.tmp
